@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HandConnect — Webcam Hand Tracking</title>
+<style>
+  :root{
+    --bg:#07070b;
+    --panel:rgba(14,16,22,.78);
+    --border:rgba(255,255,255,.1);
+    --text:#e9ecf1;
+    --dim:#8b92a5;
+    --thumb:#ff5fa8;
+    --index:#4ade80;
+    --middle:#38bdf8;
+    --ring:#a78bfa;
+    --pinky:#fbbf24;
+  }
+  *{box-sizing:border-box;}
+  html,body{height:100%;margin:0;}
+  body{
+    background:var(--bg);
+    color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    justify-content:center;
+    min-height:100%;
+    gap:14px;
+    padding:20px;
+  }
+  h1{
+    font-size:15px;
+    font-weight:600;
+    letter-spacing:.02em;
+    color:var(--dim);
+    margin:0;
+  }
+  h1 span{color:var(--text);}
+  .stage{
+    position:relative;
+    width:min(92vw, 880px);
+    aspect-ratio:4/3;
+    background:#000;
+    border-radius:16px;
+    overflow:hidden;
+    border:1px solid var(--border);
+    box-shadow:0 30px 80px -30px rgba(0,0,0,.8);
+  }
+  video{
+    position:absolute;
+    top:-9999px;
+    width:2px;
+    height:2px;
+    opacity:0;
+  }
+  canvas{
+    width:100%;
+    height:100%;
+    display:block;
+  }
+  .hud{
+    position:absolute;
+    top:14px;
+    left:14px;
+    background:var(--panel);
+    border:1px solid var(--border);
+    backdrop-filter:blur(6px);
+    border-radius:10px;
+    padding:10px 14px;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-size:12px;
+    line-height:1.9;
+    pointer-events:none;
+  }
+  .hud-row{display:flex;gap:18px;justify-content:space-between;}
+  .hud-row span{color:var(--dim);}
+  .hud-row strong{color:#5eead4;font-weight:600;}
+  .overlay-msg{
+    position:absolute;
+    inset:0;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    flex-direction:column;
+    gap:14px;
+    background:rgba(5,5,8,.88);
+    text-align:center;
+    padding:24px;
+  }
+  .overlay-msg p{
+    color:var(--dim);
+    font-size:13px;
+    max-width:320px;
+    margin:0;
+  }
+  button{
+    background:#fff;
+    color:#07070b;
+    border:none;
+    border-radius:8px;
+    padding:10px 20px;
+    font-size:14px;
+    font-weight:600;
+    cursor:pointer;
+  }
+  button:disabled{opacity:.5;cursor:default;}
+  footer{
+    color:var(--dim);
+    font-size:11px;
+    text-align:center;
+  }
+</style>
+</head>
+<body>
+
+  <h1><span>HandConnect</span> · webcam hand tracking</h1>
+
+  <div class="stage" id="stage">
+    <video id="webcam" autoplay playsinline muted></video>
+    <canvas id="overlay"></canvas>
+
+    <div class="hud">
+      <div class="hud-row"><span>Hands Detected</span><strong id="handsCount">0</strong></div>
+      <div class="hud-row"><span>FPS</span><strong id="fps">0</strong></div>
+      <div class="hud-row"><span>Gesture</span><strong id="gesture">—</strong></div>
+      <div class="hud-row"><span>Spread</span><strong id="spread">0%</strong></div>
+    </div>
+
+    <div class="overlay-msg" id="overlayMsg">
+      <button id="startBtn">Start camera</button>
+      <p id="statusText">Loads the hand-tracking model from Google, then asks for camera access. Needs an internet connection the first time.</p>
+    </div>
+  </div>
+
+  <footer>Runs fully in your browser — MediaPipe Hand Landmarker · nothing is uploaded anywhere</footer>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest";
+
+const video = document.getElementById('webcam');
+const canvas = document.getElementById('overlay');
+const ctx = canvas.getContext('2d');
+const startBtn = document.getElementById('startBtn');
+const overlayMsg = document.getElementById('overlayMsg');
+const statusText = document.getElementById('statusText');
+const elHands = document.getElementById('handsCount');
+const elFps = document.getElementById('fps');
+const elGesture = document.getElementById('gesture');
+const elSpread = document.getElementById('spread');
+
+const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+
+const CONNECTIONS = [
+  [0,1,'thumb'],[1,2,'thumb'],[2,3,'thumb'],[3,4,'thumb'],
+  [0,5,'index'],[5,6,'index'],[6,7,'index'],[7,8,'index'],
+  [5,9,'middle'],[9,10,'middle'],[10,11,'middle'],[11,12,'middle'],
+  [9,13,'ring'],[13,14,'ring'],[14,15,'ring'],[15,16,'ring'],
+  [13,17,'pinky'],[17,18,'pinky'],[18,19,'pinky'],[19,20,'pinky'],
+  [0,17,'palm'],
+];
+const COLORS = {
+  thumb:'#ff5fa8', index:'#4ade80', middle:'#38bdf8',
+  ring:'#a78bfa', pinky:'#fbbf24', palm:'rgba(255,255,255,.3)'
+};
+const TIP_FINGER = {4:'thumb', 8:'index', 12:'middle', 16:'ring', 20:'pinky'};
+const BURST_COLORS = ['#ff5fa8','#4ade80','#38bdf8','#a78bfa','#fbbf24','#ffffff'];
+
+let handLandmarker = null;
+let lastVideoTime = -1;
+let particles = [];
+let prevGesture = {};
+let frameTimes = [];
+
+function dist(a,b){ return Math.hypot(a.x-b.x, a.y-b.y); }
+
+async function initModel(delegate){
+  const vision = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
+  );
+  return HandLandmarker.createFromOptions(vision, {
+    baseOptions: { modelAssetPath: MODEL_URL, delegate },
+    runningMode: 'VIDEO',
+    numHands: 2,
+  });
+}
+
+async function start(){
+  startBtn.disabled = true;
+  statusText.textContent = 'Loading hand-tracking model…';
+  try{
+    try{ handLandmarker = await initModel('GPU'); }
+    catch(e){ handLandmarker = await initModel('CPU'); }
+  }catch(e){
+    statusText.textContent = 'Could not load the model. Check your internet connection and reload.';
+    startBtn.disabled = false;
+    return;
+  }
+
+  statusText.textContent = 'Requesting camera access…';
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: 1280, height: 960 }
+    });
+    video.srcObject = stream;
+    await video.play();
+  }catch(e){
+    statusText.textContent = 'Camera access was denied or unavailable.';
+    startBtn.disabled = false;
+    return;
+  }
+
+  video.addEventListener('loadedmetadata', () => {
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    overlayMsg.remove();
+    requestAnimationFrame(loop);
+  }, { once:true });
+}
+
+function classify(lm){
+  const wrist = lm[0];
+  const scale = dist(wrist, lm[9]) || 0.001;
+  const fingerJoints = [[8,6],[12,10],[16,14],[20,18]];
+  let extended = 0;
+  fingerJoints.forEach(([tip,pip]) => {
+    if (dist(wrist, lm[tip]) > dist(wrist, lm[pip]) * 1.05) extended++;
+  });
+  const pinchDist = dist(lm[4], lm[8]) / scale;
+  let gesture;
+  if (pinchDist < 0.45) gesture = 'Pinch!';
+  else if (extended <= 1) gesture = 'Fist';
+  else if (extended >= 3) gesture = 'Open Hand';
+  else gesture = 'Partial';
+  const spreadRaw = dist(lm[4], lm[20]) / scale / 2.6;
+  const spreadPct = Math.round(Math.max(0, Math.min(1, spreadRaw)) * 100);
+  return { gesture, spreadPct, pinchPoint: { x:(lm[4].x+lm[8].x)/2, y:(lm[4].y+lm[8].y)/2 } };
+}
+
+function spawnBurst(xNorm, yNorm, w, h){
+  const x = xNorm * w, y = yNorm * h;
+  for (let i=0; i<16; i++){
+    const angle = Math.random()*Math.PI*2;
+    const speed = 1 + Math.random()*3.2;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle)*speed, vy: Math.sin(angle)*speed,
+      life: 1, color: BURST_COLORS[(Math.random()*BURST_COLORS.length)|0]
+    });
+  }
+}
+
+function updateParticles(){
+  particles.forEach(p => { p.x += p.vx; p.y += p.vy; p.vy += 0.04; p.life -= 0.02; });
+  particles = particles.filter(p => p.life > 0);
+}
+
+function drawParticles(){
+  particles.forEach(p => {
+    ctx.globalAlpha = Math.max(p.life, 0);
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 2.6, 0, Math.PI*2);
+    ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+}
+
+function drawHand(lm, w, h){
+  ctx.lineWidth = 2.5;
+  CONNECTIONS.forEach(([a,b,finger]) => {
+    ctx.strokeStyle = COLORS[finger];
+    ctx.shadowColor = COLORS[finger];
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    ctx.moveTo(lm[a].x*w, lm[a].y*h);
+    ctx.lineTo(lm[b].x*w, lm[b].y*h);
+    ctx.stroke();
+  });
+  ctx.shadowBlur = 0;
+  lm.forEach((pt, i) => {
+    ctx.fillStyle = TIP_FINGER[i] ? COLORS[TIP_FINGER[i]] : '#ffffff';
+    ctx.beginPath();
+    ctx.arc(pt.x*w, pt.y*h, i===0?4.5:3.2, 0, Math.PI*2);
+    ctx.fill();
+  });
+}
+
+function drawHandLinks(handA, handB, w, h){
+  Object.entries(TIP_FINGER).forEach(([idx, finger]) => {
+    const a = handA[idx], b = handB[idx];
+    ctx.strokeStyle = COLORS[finger];
+    ctx.shadowColor = COLORS[finger];
+    ctx.shadowBlur = 6;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(a.x*w, a.y*h);
+    ctx.lineTo(b.x*w, b.y*h);
+    ctx.stroke();
+  });
+  ctx.shadowBlur = 0;
+}
+
+function loop(now){
+  const w = canvas.width, h = canvas.height;
+
+  if (video.currentTime !== lastVideoTime){
+    lastVideoTime = video.currentTime;
+    const result = handLandmarker.detectForVideo(video, now);
+
+    ctx.save();
+    ctx.translate(w, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(video, 0, 0, w, h);
+
+    const hands = result.landmarks || [];
+    elHands.textContent = hands.length;
+
+    let gestureLabel = '—', spreadLabel = '0%';
+    hands.forEach((lm, i) => {
+      drawHand(lm, w, h);
+      const info = classify(lm);
+      if (i === 0){ gestureLabel = info.gesture; spreadLabel = info.spreadPct + '%'; }
+      const key = 'hand'+i;
+      if (info.gesture === 'Pinch!' && prevGesture[key] !== 'Pinch!'){
+        spawnBurst(info.pinchPoint.x, info.pinchPoint.y, w, h);
+      }
+      prevGesture[key] = info.gesture;
+    });
+    if (hands.length === 2) drawHandLinks(hands[0], hands[1], w, h);
+
+    updateParticles();
+    drawParticles();
+    ctx.restore();
+
+    elGesture.textContent = gestureLabel;
+    elSpread.textContent = spreadLabel;
+
+    frameTimes.push(now);
+    frameTimes = frameTimes.filter(t => now - t < 1000);
+    elFps.textContent = frameTimes.length;
+  }
+
+  requestAnimationFrame(loop);
+}
+
+startBtn.addEventListener('click', start);
+</script>
+</body>
+</html>
